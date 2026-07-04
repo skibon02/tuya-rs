@@ -167,12 +167,7 @@ impl TuyaPacket {
             let mut combined = Vec::with_capacity(header_bytes.len() + self.payload.len());
             combined.extend_from_slice(header_bytes);
             combined.extend_from_slice(&self.payload);
-            eprintln!("[tuya] to_bytes v34+header: combined_len={} combined_hex={}", combined.len(),
-                combined.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(""));
-            let enc = crypto::aes_ecb_encrypt(key, &combined);
-            eprintln!("[tuya] to_bytes v34+header: encrypted_len={} encrypted_hex={}", enc.len(),
-                enc.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(""));
-            enc
+            crypto::aes_ecb_encrypt(key, &combined)
         } else {
             crypto::aes_ecb_encrypt(key, &self.payload)
         };
@@ -202,10 +197,6 @@ impl TuyaPacket {
             let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
             mac.update(&buf);
             let hmac_result = mac.finalize().into_bytes();
-            eprintln!("[tuya] hmac key={} data_len={} hmac={}", 
-                key.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(""),
-                buf.len(),
-                hmac_result.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(""));
             buf.extend_from_slice(&hmac_result);
         } else {
             let crc = crc32fast::hash(&buf);
@@ -275,7 +266,6 @@ impl TuyaPacket {
         } else if hmac_valid {
             (hmac_start, true)
         } else {
-            eprintln!("[tuya] integrity check failed: crc_valid={crc_valid} hmac_valid={hmac_valid} total_len={total_len} data_len={}", data.len());
             return Err(DeviceError::InvalidResponse(
                 "integrity check failed (neither CRC32 nor HMAC matched)".into()
             ));
@@ -297,7 +287,6 @@ impl TuyaPacket {
         // For v3.4+, the raw data is the encrypted blob (version header encrypted inside)
         // For v3.1-3.3, try the existing decode logic
         if is_v34 {
-            eprintln!("[tuya] from_bytes v34: raw_len={}", raw.len());
             // v3.4+ raw data: retcode(4) + encrypted_payload
             if raw.len() < 4 {
                 return Ok(TuyaPacket {
@@ -316,14 +305,12 @@ impl TuyaPacket {
             }
             let decrypted = crypto::aes_ecb_decrypt(key, encrypted)
                 .map_err(|_| DeviceError::DecryptionFailed)?;
-            eprintln!("[tuya] from_bytes v34: decrypted_len={}", decrypted.len());
             // Strip version header ("3.4\0...") if present
             let payload = if decrypted.len() > 15 && decrypted[0] == b'3' && decrypted[1] == b'.' {
                 decrypted[15..].to_vec()
             } else {
                 decrypted
             };
-            eprintln!("[tuya] from_bytes v34: payload_len={}", payload.len());
             return Ok(TuyaPacket {
                 seq_num, command, payload,
                 version: String::new(),
@@ -544,7 +531,7 @@ impl TuyaConnection {
             dev_id: config.dev_id.clone(),
             key,
             stream,
-            seq: 0,
+            seq: if is_v34 { 2 } else { 0 },
             version,
         })
     }
@@ -569,7 +556,6 @@ impl TuyaConnection {
 
         // Step 2: receive SESS_KEY_NEG_RESP
         let resp = Self::read_packet(&mut stream, real_key)?;
-        eprintln!("[tuya] sess_key step2: cmd={} payload_len={}", resp.command, resp.payload.len());
         if resp.command != TuyaCommand::SessKeyNegResp as u32 || resp.payload.len() < 48 {
             return Err(DeviceError::InvalidResponse(format!(
                 "session key negotiation step 2 failed: cmd={} len={}", resp.command, resp.payload.len()
@@ -577,8 +563,6 @@ impl TuyaConnection {
         }
 
         let remote_nonce = &resp.payload[..16];
-        eprintln!("[tuya] remote_nonce hex: {}", remote_nonce.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(""));
-        eprintln!("[tuya] remote_nonce ascii: {:?}", String::from_utf8_lossy(remote_nonce));
         let expected_hmac = {
             let mut mac = Hmac::<Sha256>::new_from_slice(real_key).unwrap();
             mac.update(&local_nonce);
@@ -611,25 +595,19 @@ impl TuyaConnection {
         for i in 0..16 {
             xored[i] = local_nonce[i] ^ remote_nonce[i];
         }
-        eprintln!("[tuya] xored nonces: {}", xored.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(""));
         let session_key = crypto::aes_ecb_encrypt_no_pad(real_key, &xored);
-        eprintln!("[tuya] encrypted session key: {}", session_key.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(""));
         let mut key = [0u8; 16];
         key.copy_from_slice(&session_key[..16]);
 
-        eprintln!("[tuya] session key negotiated successfully");
         Ok(key)
     }
 
     /// Read a single packet from the stream (used during negotiation before Self exists).
     fn read_packet(stream: &mut TcpStream, key: &[u8; 16]) -> Result<TuyaPacket, DeviceError> {
         let mut header = [0u8; 16];
-        stream.read_exact(&mut header).map_err(|e| {
-            eprintln!("[tuya] read_packet header error: {e:?} kind={:?}", e.kind());
-            match e.kind() {
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => DeviceError::Timeout,
-                _ => DeviceError::Disconnected,
-            }
+        stream.read_exact(&mut header).map_err(|e| match e.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => DeviceError::Timeout,
+            _ => DeviceError::Disconnected,
         })?;
 
         let prefix = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
@@ -645,12 +623,9 @@ impl TuyaConnection {
         }
 
         let mut rest = vec![0u8; data_len];
-        stream.read_exact(&mut rest).map_err(|e| {
-            eprintln!("[tuya] read_packet body error: {e:?} kind={:?} data_len={data_len}", e.kind());
-            match e.kind() {
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => DeviceError::Timeout,
-                _ => DeviceError::Disconnected,
-            }
+        stream.read_exact(&mut rest).map_err(|e| match e.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => DeviceError::Timeout,
+            _ => DeviceError::Disconnected,
         })?;
 
         let mut full = Vec::with_capacity(16 + data_len);
@@ -682,24 +657,11 @@ impl Transport for TuyaConnection {
         };
         let bytes = packet.to_bytes(&self.key);
 
-        eprintln!("[tuya] send cmd={} seq={} len={}", command as u32, self.seq, bytes.len());
-        eprintln!("[tuya] send hex: {}", bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
-
         self.stream
             .write_all(&bytes)
             .map_err(|_| DeviceError::Disconnected)?;
 
-        match self.recv_packet() {
-            Ok(pkt) => {
-                eprintln!("[tuya] recv cmd={} seq={} payload={}", pkt.command, pkt.seq_num,
-                    String::from_utf8_lossy(&pkt.payload).chars().take(200).collect::<String>());
-                Ok(pkt)
-            }
-            Err(e) => {
-                eprintln!("[tuya] recv error: {e}");
-                Err(e)
-            }
-        }
+        self.recv_packet()
     }
 
     fn recv(&mut self) -> Result<TuyaPacket, DeviceError> {

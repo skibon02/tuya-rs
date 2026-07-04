@@ -1,5 +1,5 @@
 use aes::Aes128;
-use cipher::{BlockDecrypt, BlockEncrypt, KeyInit, Iv};
+use cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use thiserror::Error;
 
 /// Cryptographic operation errors.
