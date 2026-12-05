@@ -1,5 +1,7 @@
 use aes::Aes128;
-use cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit as AeadKeyInit, Payload};
+use aes_gcm::{Aes128Gcm, Nonce};
+use cipher::{BlockDecrypt, BlockEncrypt};
 use thiserror::Error;
 
 /// Cryptographic operation errors.
@@ -11,6 +13,47 @@ pub enum CryptoError {
     /// Data length is not a multiple of 16.
     #[error("data length must be a multiple of 16 for raw decryption")]
     InvalidLength,
+    /// AES-GCM authentication tag verification failed.
+    #[error("GCM authentication failed")]
+    GcmAuthFailed,
+}
+
+/// AES-128-GCM encrypt with a 12-byte nonce.
+///
+/// Returns `nonce || ciphertext || tag` (the tag is 16 bytes), matching the
+/// Tuya v3.5 (6699) wire layout. `aad` is authenticated but not encrypted.
+pub fn aes_gcm_encrypt(key: &[u8; 16], nonce: &[u8; 12], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
+    let cipher = Aes128Gcm::new(key.into());
+    let payload = Payload { msg: plaintext, aad };
+    let ct = cipher
+        .encrypt(Nonce::from_slice(nonce), payload)
+        .expect("GCM encryption is infallible for valid nonce lengths");
+    let mut out = Vec::with_capacity(12 + ct.len());
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&ct);
+    out
+}
+
+/// AES-128-GCM decrypt. `data` is the ciphertext only (no nonce, no tag).
+/// `tag` is the 16-byte authentication tag; `aad` is authenticated data.
+pub fn aes_gcm_decrypt(
+    key: &[u8; 16],
+    nonce: &[u8; 12],
+    data: &[u8],
+    aad: &[u8],
+    tag: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if tag.len() != 16 {
+        return Err(CryptoError::GcmAuthFailed);
+    }
+    let cipher = Aes128Gcm::new(key.into());
+    let mut ct_with_tag = Vec::with_capacity(data.len() + 16);
+    ct_with_tag.extend_from_slice(data);
+    ct_with_tag.extend_from_slice(tag);
+    let payload = Payload { msg: &ct_with_tag, aad };
+    cipher
+        .decrypt(Nonce::from_slice(nonce), payload)
+        .map_err(|_| CryptoError::GcmAuthFailed)
 }
 
 /// AES-128-ECB encrypt with PKCS7 padding.

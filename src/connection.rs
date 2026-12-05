@@ -95,6 +95,9 @@ pub enum DeviceError {
 
 const MAGIC_PREFIX: u32 = 0x000055AA;
 const MAGIC_SUFFIX: u32 = 0x0000AA55;
+/// v3.5 (6699) frame magic — a different wire format from 55AA.
+const MAGIC_PREFIX_6699: u32 = 0x00006699;
+const MAGIC_SUFFIX_6699: u32 = 0x00009966;
 /// Maximum allowed packet payload size (64 KB). Protects against
 /// malformed packets that would otherwise cause unbounded allocation.
 const MAX_PACKET_SIZE: usize = 65_536;
@@ -142,9 +145,12 @@ impl TuyaPacket {
     /// Encode a packet to bytes.
     ///
     /// v3.1-3.3: AES-ECB encrypt payload, prepend version header, append CRC32.
-    /// v3.4+: AES-ECB encrypt (version_header + payload), append HMAC-SHA256.
+    /// v3.4: AES-ECB encrypt (version_header + payload), append HMAC-SHA256.
+    /// v3.5: AES-GCM over (version_header + payload) with the 18-byte 6699
+    /// header as AAD; a 12-byte nonce is prepended and a 16-byte tag appended.
     pub fn to_bytes(&self, key: &[u8; 16]) -> Vec<u8> {
-        let is_v34 = self.version.starts_with("3.4") || self.version.starts_with("3.5");
+        let is_v35 = self.version.starts_with("3.5");
+        let is_v34 = self.version.starts_with("3.4");
 
         // Commands that skip the protocol header
         let needs_header = !matches!(
@@ -162,8 +168,12 @@ impl TuyaPacket {
             b""
         };
 
+        if is_v35 {
+            return self.to_bytes_6699(key, header_bytes);
+        }
+
         let encrypted = if is_v34 && needs_header {
-            // v3.4+: encrypt version header together with payload
+            // v3.4: encrypt version header together with payload
             let mut combined = Vec::with_capacity(header_bytes.len() + self.payload.len());
             combined.extend_from_slice(header_bytes);
             combined.extend_from_slice(&self.payload);
@@ -173,7 +183,7 @@ impl TuyaPacket {
         };
 
         let data_len = if is_v34 {
-            // v3.4+: always HMAC(32) + suffix(4)
+            // v3.4: always HMAC(32) + suffix(4)
             (if needs_header { 0 } else { header_bytes.len() }) + encrypted.len() + 32 + 4
         } else {
             header_bytes.len() + encrypted.len() + 8 // +4 CRC +4 suffix
@@ -186,7 +196,7 @@ impl TuyaPacket {
         buf.extend_from_slice(&(data_len as u32).to_be_bytes());
 
         if is_v34 && needs_header {
-            // v3.4+ with header: encrypted data only (header is inside encrypted blob)
+            // v3.4 with header: encrypted data only (header is inside encrypted blob)
             buf.extend_from_slice(&encrypted);
         } else {
             buf.extend_from_slice(header_bytes);
@@ -207,16 +217,53 @@ impl TuyaPacket {
         buf
     }
 
+    /// Encode a v3.5 (6699) packet.
+    ///
+    /// Wire layout: `prefix(4) unknown(2) seq(4) cmd(4) len(4)` header, then
+    /// `nonce(12) || ciphertext || tag(16)`, then `suffix(4)`. The 14 bytes
+    /// following the prefix are authenticated as AAD. `len` counts the
+    /// nonce + ciphertext + tag (i.e. excludes only the suffix).
+    fn to_bytes_6699(&self, key: &[u8; 16], header_bytes: &[u8]) -> Vec<u8> {
+        let mut plaintext = Vec::with_capacity(header_bytes.len() + self.payload.len());
+        plaintext.extend_from_slice(header_bytes);
+        plaintext.extend_from_slice(&self.payload);
+
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).expect("OS RNG unavailable");
+
+        // Header without prefix: unknown(u16) + seq(u32) + cmd(u32) + len(u32).
+        // len = nonce(12) + ciphertext + tag(16); ciphertext len == plaintext len for GCM.
+        let ct_len = plaintext.len();
+        let len_field = (12 + ct_len + 16) as u32;
+        let mut header_tail = Vec::with_capacity(14);
+        header_tail.extend_from_slice(&0u16.to_be_bytes()); // unknown
+        header_tail.extend_from_slice(&self.seq_num.to_be_bytes());
+        header_tail.extend_from_slice(&self.command.to_be_bytes());
+        header_tail.extend_from_slice(&len_field.to_be_bytes());
+
+        let sealed = crypto::aes_gcm_encrypt(key, &nonce, &plaintext, &header_tail);
+        // sealed = nonce(12) || ciphertext || tag(16); we already have nonce.
+
+        let mut buf = Vec::with_capacity(18 + sealed.len() + 4);
+        buf.extend_from_slice(&MAGIC_PREFIX_6699.to_be_bytes());
+        buf.extend_from_slice(&header_tail);
+        buf.extend_from_slice(&sealed);
+        buf.extend_from_slice(&MAGIC_SUFFIX_6699.to_be_bytes());
+        buf
+    }
+
     /// Decode a packet from bytes, decrypting the payload.
     ///
-    /// Supports both v3.1-3.3 (CRC32) and v3.4+ (HMAC-SHA256) integrity checks.
+    /// Supports v3.1-3.3 (CRC32), v3.4 (HMAC-SHA256), and v3.5 (6699/AES-GCM).
     pub fn from_bytes(data: &[u8], key: &[u8; 16]) -> Result<Self, DeviceError> {
         if data.len() < 24 {
             return Err(DeviceError::InvalidResponse("packet too short".into()));
         }
 
-        // Verify prefix
         let prefix = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+        if prefix == MAGIC_PREFIX_6699 {
+            return Self::from_bytes_6699(data, key);
+        }
         if prefix != MAGIC_PREFIX {
             return Err(DeviceError::InvalidResponse(format!(
                 "bad prefix: 0x{prefix:08X}"
@@ -245,8 +292,8 @@ impl TuyaPacket {
         }
 
         // Try CRC32 first (v3.1-3.3), then HMAC (v3.4+)
-        let crc_start = suffix_start - 4;
-        let crc_valid = {
+        let crc_start = suffix_start.saturating_sub(4);
+        let crc_valid = suffix_start >= 4 && {
             let received_crc = u32::from_be_bytes([
                 data[crc_start], data[crc_start + 1], data[crc_start + 2], data[crc_start + 3],
             ]);
@@ -254,8 +301,8 @@ impl TuyaPacket {
             received_crc == computed_crc
         };
 
-        let hmac_start = suffix_start - 32;
-        let hmac_valid = hmac_start >= 16 && {
+        let hmac_valid = suffix_start >= 48 && {
+            let hmac_start = suffix_start - 32;
             let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
             mac.update(&data[..hmac_start]);
             mac.verify_slice(&data[hmac_start..suffix_start]).is_ok()
@@ -264,7 +311,7 @@ impl TuyaPacket {
         let (data_end, is_v34) = if crc_valid {
             (crc_start, false)
         } else if hmac_valid {
-            (hmac_start, true)
+            (suffix_start - 32, true)
         } else {
             return Err(DeviceError::InvalidResponse(
                 "integrity check failed (neither CRC32 nor HMAC matched)".into()
@@ -339,6 +386,70 @@ impl TuyaPacket {
             raw.len(),
             if raw.len() > 64 { "..." } else { "" }
         )))
+    }
+
+    /// Decode a v3.5 (6699) packet.
+    ///
+    /// Layout: `prefix(4) unknown(2) seq(4) cmd(4) len(4)` header, then
+    /// `nonce(12) || ciphertext || tag(16)`, then `suffix(4)`. The 14 header
+    /// bytes after the prefix are the GCM AAD. `len` = nonce + ciphertext + tag.
+    fn from_bytes_6699(data: &[u8], key: &[u8; 16]) -> Result<Self, DeviceError> {
+        const HEADER_LEN: usize = 18;
+        if data.len() < HEADER_LEN + 12 + 16 + 4 {
+            return Err(DeviceError::InvalidResponse("6699 packet too short".into()));
+        }
+
+        let seq_num = u32::from_be_bytes([data[6], data[7], data[8], data[9]]);
+        let command = u32::from_be_bytes([data[10], data[11], data[12], data[13]]);
+        let len_field = u32::from_be_bytes([data[14], data[15], data[16], data[17]]) as usize;
+
+        // len_field = nonce(12) + ciphertext + tag(16); suffix(4) follows.
+        let body_end = HEADER_LEN + len_field;
+        if data.len() < body_end + 4 {
+            return Err(DeviceError::InvalidResponse("6699 packet truncated".into()));
+        }
+        let suffix = u32::from_be_bytes([
+            data[body_end],
+            data[body_end + 1],
+            data[body_end + 2],
+            data[body_end + 3],
+        ]);
+        if suffix != MAGIC_SUFFIX_6699 {
+            return Err(DeviceError::InvalidResponse(format!(
+                "bad 6699 suffix: 0x{suffix:08X}"
+            )));
+        }
+
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&data[HEADER_LEN..HEADER_LEN + 12]);
+        let ct_start = HEADER_LEN + 12;
+        let ct_end = body_end - 16;
+        if ct_end < ct_start {
+            return Err(DeviceError::InvalidResponse("6699 empty ciphertext".into()));
+        }
+        let ciphertext = &data[ct_start..ct_end];
+        let tag = &data[ct_end..body_end];
+        let aad = &data[4..HEADER_LEN];
+
+        let decrypted = crypto::aes_gcm_decrypt(key, &nonce, ciphertext, aad, tag)
+            .map_err(|_| DeviceError::DecryptionFailed)?;
+
+        // A 6699 frame's plaintext always begins with a 4-byte return code;
+        // strip it, then strip the 15-byte version header if present.
+        let mut payload: &[u8] = &decrypted;
+        if payload.len() >= 4 {
+            payload = &payload[4..];
+        }
+        if payload.len() > 15 && payload[0] == b'3' && payload[1] == b'.' {
+            payload = &payload[15..];
+        }
+
+        Ok(TuyaPacket {
+            seq_num,
+            command,
+            payload: payload.to_vec(),
+            version: String::new(),
+        })
     }
 
     /// Try to decode the data region of a v3.3 packet.
@@ -542,7 +653,11 @@ impl TuyaConnection {
         real_key: &[u8; 16],
         version: &str,
     ) -> Result<[u8; 16], DeviceError> {
-        let local_nonce: [u8; 16] = *b"0123456789abcdef";
+        let is_v35 = version.starts_with("3.5");
+        // Fresh random client nonce per negotiation (avoids GCM nonce reuse
+        // across sessions under the derived key).
+        let mut local_nonce = [0u8; 16];
+        getrandom::fill(&mut local_nonce).expect("OS RNG unavailable");
 
         // Step 1: send SESS_KEY_NEG_START with local nonce
         let pkt = TuyaPacket {
@@ -590,46 +705,74 @@ impl TuyaConnection {
         // Small delay after session key negotiation before using the new key
         std::thread::sleep(Duration::from_millis(100));
 
-        // Derive session key: XOR nonces, then AES-ECB encrypt with real key
+        // Derive session key: XOR the two nonces, then encrypt with the real key.
         let mut xored = [0u8; 16];
         for i in 0..16 {
             xored[i] = local_nonce[i] ^ remote_nonce[i];
         }
-        let session_key = crypto::aes_ecb_encrypt_no_pad(real_key, &xored);
         let mut key = [0u8; 16];
-        key.copy_from_slice(&session_key[..16]);
+        if is_v35 {
+            // v3.5: AES-GCM with iv = local_nonce[..12]; take the ciphertext
+            // (skip the 12-byte nonce prefix, drop the 16-byte tag).
+            let mut iv = [0u8; 12];
+            iv.copy_from_slice(&local_nonce[..12]);
+            let sealed = crypto::aes_gcm_encrypt(real_key, &iv, &xored, &[]);
+            key.copy_from_slice(&sealed[12..28]);
+        } else {
+            // v3.4: AES-ECB encrypt (no padding).
+            let session_key = crypto::aes_ecb_encrypt_no_pad(real_key, &xored);
+            key.copy_from_slice(&session_key[..16]);
+        }
 
         Ok(key)
     }
 
     /// Read a single packet from the stream (used during negotiation before Self exists).
     fn read_packet(stream: &mut TcpStream, key: &[u8; 16]) -> Result<TuyaPacket, DeviceError> {
-        let mut header = [0u8; 16];
-        stream.read_exact(&mut header).map_err(|e| match e.kind() {
+        let read_err = |e: std::io::Error| match e.kind() {
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => DeviceError::Timeout,
             _ => DeviceError::Disconnected,
-        })?;
+        };
+
+        let mut header = [0u8; 16];
+        stream.read_exact(&mut header).map_err(read_err)?;
 
         let prefix = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-        if prefix != MAGIC_PREFIX {
-            return Err(DeviceError::InvalidResponse(format!("bad prefix: 0x{prefix:08X}")));
-        }
 
-        let data_len = u32::from_be_bytes([header[12], header[13], header[14], header[15]]) as usize;
-        if data_len > MAX_PACKET_SIZE {
+        let (header_tail, body_len) = if prefix == MAGIC_PREFIX_6699 {
+            // 6699 header is 18 bytes: prefix(4) unknown(2) seq(4) cmd(4) len(4).
+            // We already read the first 16; read the last 2 to complete len.
+            let mut extra = [0u8; 2];
+            stream.read_exact(&mut extra).map_err(read_err)?;
+            let len_field =
+                u32::from_be_bytes([header[14], header[15], extra[0], extra[1]]) as usize;
+            // body = nonce+ciphertext+tag(len_field) + suffix(4)
+            (Some(extra), len_field + 4)
+        } else if prefix == MAGIC_PREFIX {
+            // 55AA header is 16 bytes: prefix, seq, cmd, len.
+            let data_len =
+                u32::from_be_bytes([header[12], header[13], header[14], header[15]]) as usize;
+            (None, data_len)
+        } else {
             return Err(DeviceError::InvalidResponse(format!(
-                "packet too large: {data_len} bytes (max {MAX_PACKET_SIZE})"
+                "bad prefix: 0x{prefix:08X}"
+            )));
+        };
+
+        if body_len > MAX_PACKET_SIZE {
+            return Err(DeviceError::InvalidResponse(format!(
+                "packet too large: {body_len} bytes (max {MAX_PACKET_SIZE})"
             )));
         }
 
-        let mut rest = vec![0u8; data_len];
-        stream.read_exact(&mut rest).map_err(|e| match e.kind() {
-            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => DeviceError::Timeout,
-            _ => DeviceError::Disconnected,
-        })?;
-
-        let mut full = Vec::with_capacity(16 + data_len);
+        let mut full = Vec::with_capacity(16 + header_tail.map_or(0, |_| 2) + body_len);
         full.extend_from_slice(&header);
+        if let Some(extra) = header_tail {
+            full.extend_from_slice(&extra);
+        }
+
+        let mut rest = vec![0u8; body_len];
+        stream.read_exact(&mut rest).map_err(read_err)?;
         full.extend_from_slice(&rest);
 
         TuyaPacket::from_bytes(&full, key)
@@ -860,7 +1003,7 @@ mod tests {
         pkt[16] ^= 0xFF;
         let err = TuyaPacket::from_bytes(&pkt, key).unwrap_err();
         let msg = format!("{err}");
-        assert!(msg.contains("CRC mismatch"));
+        assert!(msg.contains("integrity check failed"));
     }
 
     #[test]
@@ -1030,5 +1173,95 @@ mod tests {
         let err = TuyaPacket::from_bytes(&pkt, key).unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("..."));
+    }
+
+    // ── v3.5 (6699 / AES-GCM) ───────────────────────────────
+
+    #[test]
+    fn v35_roundtrip_control() {
+        let key = b"0123456789abcdef";
+        let payload = br#"{"protocol":5,"t":123,"data":{"dps":{"20":true}}}"#;
+        let pkt = TuyaPacket {
+            seq_num: 7,
+            command: TuyaCommand::ControlNew as u32,
+            payload: payload.to_vec(),
+            version: "3.5".into(),
+        };
+        let bytes = pkt.to_bytes(key);
+        // prefix/suffix are 6699/9966
+        assert_eq!(&bytes[..4], &MAGIC_PREFIX_6699.to_be_bytes());
+        assert_eq!(&bytes[bytes.len() - 4..], &MAGIC_SUFFIX_6699.to_be_bytes());
+        // header len field counts nonce + ciphertext + tag; ciphertext is
+        // version_header(15) + payload, no retcode on requests.
+        let len_field =
+            u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+        assert_eq!(len_field, 12 + 15 + payload.len() + 16);
+    }
+
+    #[test]
+    fn v35_decode_response_frame() {
+        let key = b"0123456789abcdef";
+        // A device response: retcode(4) + version_header(15) + payload.
+        let payload = br#"{"dps":{"20":true}}"#;
+        let mut plaintext = Vec::new();
+        plaintext.extend_from_slice(&0u32.to_be_bytes()); // retcode
+        let mut vh = [0u8; 15];
+        vh[..3].copy_from_slice(b"3.5");
+        plaintext.extend_from_slice(&vh);
+        plaintext.extend_from_slice(payload);
+
+        let frame = build_6699_frame(key, 9, TuyaCommand::ControlNew as u32, &plaintext);
+        let decoded = TuyaPacket::from_bytes(&frame, key).unwrap();
+        assert_eq!(decoded.seq_num, 9);
+        assert_eq!(decoded.command, TuyaCommand::ControlNew as u32);
+        assert_eq!(decoded.payload, payload);
+    }
+
+    /// Build a 6699 frame from already-assembled plaintext (retcode included).
+    fn build_6699_frame(key: &[u8; 16], seq: u32, cmd: u32, plaintext: &[u8]) -> Vec<u8> {
+        let nonce = [0x11u8; 12];
+        let mut header_tail = Vec::new();
+        header_tail.extend_from_slice(&0u16.to_be_bytes());
+        header_tail.extend_from_slice(&seq.to_be_bytes());
+        header_tail.extend_from_slice(&cmd.to_be_bytes());
+        let len_field = (12 + plaintext.len() + 16) as u32;
+        header_tail.extend_from_slice(&len_field.to_be_bytes());
+        let sealed = crypto::aes_gcm_encrypt(key, &nonce, plaintext, &header_tail);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&MAGIC_PREFIX_6699.to_be_bytes());
+        buf.extend_from_slice(&header_tail);
+        buf.extend_from_slice(&sealed);
+        buf.extend_from_slice(&MAGIC_SUFFIX_6699.to_be_bytes());
+        buf
+    }
+
+    #[test]
+    fn v35_roundtrip_no_header_cmd() {
+        let key = b"0123456789abcdef";
+        // DpQueryNew (16) skips the version header; a *response* to it still
+        // carries a retcode, so decode strips it and leaves the JSON.
+        let payload = b"{}".to_vec();
+        let mut plaintext = Vec::new();
+        plaintext.extend_from_slice(&0u32.to_be_bytes()); // retcode
+        plaintext.extend_from_slice(&payload);
+        let frame = build_6699_frame(key, 3, TuyaCommand::DpQueryNew as u32, &plaintext);
+        let decoded = TuyaPacket::from_bytes(&frame, key).unwrap();
+        assert_eq!(decoded.payload, payload);
+    }
+
+    #[test]
+    fn v35_bad_tag_rejected() {
+        let key = b"0123456789abcdef";
+        let pkt = TuyaPacket {
+            seq_num: 1,
+            command: TuyaCommand::ControlNew as u32,
+            payload: b"{\"x\":1}".to_vec(),
+            version: "3.5".into(),
+        };
+        let mut bytes = pkt.to_bytes(key);
+        // flip a ciphertext byte (body starts at 18, after the 12-byte nonce)
+        bytes[18 + 12] ^= 0xFF;
+        let err = TuyaPacket::from_bytes(&bytes, key).unwrap_err();
+        assert!(matches!(err, DeviceError::DecryptionFailed));
     }
 }
