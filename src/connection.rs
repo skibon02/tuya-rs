@@ -36,6 +36,10 @@ pub struct DeviceConfig {
     pub version: f32,
     /// TCP port (default 6668).
     pub port: u16,
+    /// TCP connect timeout (default 5 s).
+    pub connect_timeout: Duration,
+    /// Socket read timeout (default 5 s).
+    pub read_timeout: Duration,
 }
 
 impl DeviceConfig {
@@ -67,6 +71,8 @@ impl Default for DeviceConfig {
             local_key: String::new(),
             version: 3.3,
             port: 6668,
+            connect_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -610,13 +616,13 @@ impl TuyaConnection {
             .parse()
             .map_err(|e: std::net::AddrParseError| DeviceError::ConnectionFailed(e.to_string()))?;
 
-        let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5))
+        let mut stream = TcpStream::connect_timeout(&sock_addr, config.connect_timeout)
             .map_err(|e| DeviceError::ConnectionFailed(e.to_string()))?;
         stream
             .set_nodelay(true)
             .map_err(|e| DeviceError::ConnectionFailed(e.to_string()))?;
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(config.read_timeout))
             .map_err(|e| DeviceError::ConnectionFailed(e.to_string()))?;
 
         let key_bytes = config.local_key.as_bytes();
